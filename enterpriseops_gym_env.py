@@ -40,6 +40,71 @@ DEFAULT_SERVER_URLS: dict[str, str] = {
 
 ALL_DOMAINS = ["teams", "csm", "calendar", "email", "itsm", "hr", "drive", "hybrid"]
 
+DOCKER_IMAGES: dict[str, dict[str, str | int]] = {
+    "sn-csm-server": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-csm:latest", "port": 8005},
+    "gym-teams-mcp": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-teams:latest", "port": 8005},
+    "gym-calendar": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-calendar:latest", "port": 8003},
+    "gym-email-mcp": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-email:latest", "port": 8005},
+    "gym-itsm-mcp": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-itsm:latest", "port": 8005},
+    "sn-hr-internal": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-hr:latest", "port": 8005},
+    "gym-google-drive-mcp": {"image": "shivakrishnareddyma225/enterpriseops-gym-mcp-drive:latest", "port": 8005},
+}
+
+
+# -- Sandbox management -------------------------------------------------------
+
+
+def _create_sandboxes(timeout_minutes: int = 120) -> tuple[dict[str, str], list[str]]:
+    """Create Prime Intellect sandboxes for all MCP servers and return their URLs.
+
+    Args:
+        timeout_minutes: Sandbox timeout.
+
+    Returns:
+        Tuple of (server_urls mapping, list of sandbox IDs for cleanup).
+    """
+    from prime_sandboxes import APIClient, CreateSandboxRequest, SandboxClient
+
+    client = SandboxClient(APIClient())
+
+    sandbox_ids: list[str] = []
+    server_urls: dict[str, str] = {}
+
+    for name, cfg in DOCKER_IMAGES.items():
+        logger.info("Creating sandbox for %s (%s)...", name, cfg["image"])
+        sandbox = client.create(CreateSandboxRequest(
+            name=f"eops-{name}",
+            docker_image=cfg["image"],
+            cpu_cores=1,
+            memory_gb=2,
+            timeout_minutes=timeout_minutes,
+            labels=["enterpriseops-gym"],
+        ))
+        sandbox_ids.append(sandbox.id)
+
+    # Wait for all sandboxes to be ready
+    logger.info("Waiting for %d sandboxes to be ready...", len(sandbox_ids))
+    client.bulk_wait_for_creation(sandbox_ids)
+
+    # Expose MCP ports and collect URLs
+    for name, sandbox_id in zip(DOCKER_IMAGES, sandbox_ids):
+        port = int(DOCKER_IMAGES[name]["port"])
+        exposed = client.expose(sandbox_id, port=port, name="mcp")
+        server_urls[name] = exposed.url
+        logger.info("Sandbox %s ready at %s", name, exposed.url)
+
+    return server_urls, sandbox_ids
+
+
+def _destroy_sandboxes(sandbox_ids: list[str]) -> None:
+    """Delete sandboxes created by ``_create_sandboxes``."""
+    from prime_sandboxes import APIClient, SandboxClient
+
+    client = SandboxClient(APIClient())
+
+    client.bulk_delete(sandbox_ids=sandbox_ids)
+    logger.info("Deleted %d sandboxes", len(sandbox_ids))
+
 
 # -- Helpers ------------------------------------------------------------------
 
@@ -114,11 +179,13 @@ class EOpsGymEnv(vf.ToolEnv):
         gym_dbs_path: str,
         max_turns: int = 50,
         llm_client: LLMClient | None = None,
+        sandbox_ids: list[str] | None = None,
         **kwargs: Any,
     ):
         self.server_urls = server_urls
         self.gym_dbs_path = gym_dbs_path
         self.llm_client = llm_client
+        self._sandbox_ids = sandbox_ids or []
         self.clients: dict[str, MCPClient] = {}
         self.tool_to_server: dict[str, str] = {}
         self._all_tool_defs: list[Tool] = []
@@ -239,8 +306,11 @@ class EOpsGymEnv(vf.ToolEnv):
 
     @vf.teardown
     async def _teardown(self) -> None:
-        """Release MCP clients on environment shutdown."""
+        """Release MCP clients and destroy sandboxes on environment shutdown."""
         self.clients.clear()
+        if self._sandbox_ids:
+            _destroy_sandboxes(self._sandbox_ids)
+            self._sandbox_ids = []
 
 
 # -- Dataset builder ----------------------------------------------------------
@@ -403,6 +473,8 @@ def load_environment(
     domains: list[str] | None = None,
     max_turns: int = 50,
     llm_client: LLMClient | None = None,
+    use_sandboxes: bool = False,
+    sandbox_timeout_minutes: int = 120,
     **kwargs: Any,
 ) -> vf.Environment:
     """Load EnterpriseOps-Gym as a Verifiers environment.
@@ -410,6 +482,7 @@ def load_environment(
     Args:
         server_urls: MCP server name to base URL mapping.
             Defaults to localhost with the standard ports from the EnterpriseOps-Gym Docker setup.
+            Ignored when ``use_sandboxes=True``.
         gym_dbs_path: Path to directory with extracted SQL seed files (from ``gym_dbs.zip``).
         hf_dataset: HuggingFace dataset repo ID.
         mode: Tool-set mode (``oracle``, ``plus_5_tools``, ``plus_10_tools``, ``plus_15_tools``).
@@ -417,11 +490,19 @@ def load_environment(
         max_turns: Maximum agent turns per task.
         llm_client: Optional ``benchmark.llm_client.LLMClient`` instance for ``response_check``
             verifiers. If not provided, ``response_check`` verifiers will fail gracefully.
+        use_sandboxes: If True, create Prime Intellect sandboxes for the MCP servers
+            instead of expecting local Docker containers. Requires a Prime Intellect
+            account with billing.
+        sandbox_timeout_minutes: Sandbox timeout (default 120 minutes).
 
     Returns:
         A configured ``EOpsGymEnv`` ready for evaluation.
     """
-    urls = server_urls or dict(DEFAULT_SERVER_URLS)
+    if use_sandboxes:
+        urls, sandbox_ids = _create_sandboxes(timeout_minutes=sandbox_timeout_minutes)
+    else:
+        urls = server_urls or dict(DEFAULT_SERVER_URLS)
+        sandbox_ids: list[str] = []
     doms = domains or list(ALL_DOMAINS)
 
     dataset = _build_dataset(hf_dataset, mode, doms)
@@ -432,6 +513,7 @@ def load_environment(
         gym_dbs_path=gym_dbs_path,
         max_turns=max_turns,
         llm_client=llm_client,
+        sandbox_ids=sandbox_ids,
         dataset=dataset,
         rubric=rubric,
         **kwargs,
