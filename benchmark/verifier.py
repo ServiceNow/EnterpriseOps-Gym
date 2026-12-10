@@ -1,6 +1,7 @@
 import httpx
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Union
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -10,6 +11,36 @@ from benchmark.mcp_client import MCPClient
 from benchmark.models import VerifierConfig
 
 logger = logging.getLogger(__name__)
+
+# A plain decimal number such as "1", "-3" or "42.0". Deliberately excludes
+# whitespace, exponents, "nan"/"inf" and other forms float() would accept.
+_PLAIN_NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+
+
+def _is_number(value: Any) -> bool:
+    # bool is a subclass of int; do not treat True/False as numbers here.
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _parse_plain_number(value: Any) -> Optional[Union[int, float]]:
+    """Return the number a string like "1" or "42.0" spells, else None."""
+    if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value):
+        return float(value) if "." in value else int(value)
+    return None
+
+
+def _align_numeric_types(actual: Any, expected: Any) -> tuple:
+    """If one side is a number and the other a plain numeric string, parse the string.
+
+    Some dataset verifiers store a numeric expected_value as a string (e.g. "1")
+    while the sql-runner returns an int, so `1 == "1"` would always fail.
+    Two strings, or non-numeric strings, are left untouched.
+    """
+    if _is_number(actual) and (number := _parse_plain_number(expected)) is not None:
+        expected = number
+    elif _is_number(expected) and (number := _parse_plain_number(actual)) is not None:
+        actual = number
+    return actual, expected
 
 
 class VerifierEngine:
@@ -376,6 +407,9 @@ class VerifierEngine:
     ) -> Dict[str, Any]:
         """Compare actual vs expected values"""
         try:
+            if comparison_type in ("equals", "greater_than", "less_than"):
+                actual, expected = _align_numeric_types(actual, expected)
+
             if comparison_type == "equals":
                 passed = actual == expected
             elif comparison_type == "greater_than":
